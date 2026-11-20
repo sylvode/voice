@@ -3,8 +3,8 @@
 PRX Voice — English TTS HTTP Server (sherpa-onnx Piper VITS)
 Same API as tts_server.py but uses English voice model.
 
-启动: python3 models/tts_server_en.py
-端口: 8767
+Start: python3 -u models/tts_server_en.py
+Port: 8767
 """
 import json
 import os
@@ -13,6 +13,16 @@ import traceback
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
 import sherpa_onnx
+
+# Piper models phonemize through the espeak-ng data directory (data_dir below).
+# sherpa-onnx >= 2.0 ignores data_dir and has no built-in phonemizer, so every
+# synthesis would fail with "no lexicon, and no frontend available".
+_version = getattr(sherpa_onnx, "__version__", "0")
+if int(_version.split(".")[0] or 0) >= 2:
+    raise SystemExit(
+        f"sherpa-onnx {_version} is not supported by tts_server_en.py: "
+        "install sherpa-onnx<2 (pip install -r models/requirements.txt)"
+    )
 
 MODEL_DIR = os.environ.get(
     "TTS_EN_MODEL_DIR",
@@ -69,10 +79,18 @@ class TTSHandler(BaseHTTPRequestHandler):
                 speed = float(req.get("speed", 1.0))
 
                 if not text:
-                    self.send_json({"error": "empty text"})
+                    self.send_json({"error": "empty text"}, status=400)
                     return
 
                 audio = tts.generate(text, sid=0, speed=speed)
+                if audio.sample_rate <= 0 or len(audio.samples) == 0:
+                    msg = (
+                        f"synthesis produced no audio for {text[:40]!r} "
+                        "(check the server log for the sherpa-onnx error)"
+                    )
+                    print(f"EN TTS: {msg}")
+                    self.send_json({"error": msg}, status=500)
+                    return
                 samples = audio.samples
                 if audio.sample_rate != OUTPUT_SAMPLE_RATE:
                     samples = resample(samples, audio.sample_rate, OUTPUT_SAMPLE_RATE)
@@ -94,7 +112,7 @@ class TTSHandler(BaseHTTPRequestHandler):
 
             except Exception as e:
                 traceback.print_exc()
-                self.send_json({"error": str(e)})
+                self.send_json({"error": str(e)}, status=500)
         else:
             self.send_error(404)
 
@@ -104,9 +122,9 @@ class TTSHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-    def send_json(self, data):
+    def send_json(self, data, status=200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

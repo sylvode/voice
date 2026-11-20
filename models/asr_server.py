@@ -3,8 +3,8 @@
 PRX Voice — 本地 ASR HTTP Server (sherpa-onnx)
 接收 POST /asr 的 PCM16 音频，返回识别文本。
 
-启动: python3 models/asr_server.py
-端口: 8765
+Start: python3 -u models/asr_server.py
+Port: 8765
 """
 import json
 import os

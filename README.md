@@ -79,6 +79,84 @@ PRX_VOICE_SERVER__PORT=8080 cargo run -p prx-voice-bin
 
 The server starts on `http://localhost:3000` by default.
 
+### Running the real voice path locally
+
+The realtime stream handlers (`/api/v1/sessions/{id}/stream`, `/api/v1/stream`) call local
+model services over HTTP. Start them in this order, each in its own terminal, from the
+repository root (the default model paths are relative to it).
+
+```bash
+# 0. One-time setup: Python packages and models (about 270 MB of downloads)
+python3 -m venv models/.venv
+models/.venv/bin/pip install -r models/requirements.txt   # pins sherpa-onnx<2, see the note below
+bash models/download.sh
+
+# 1. ASR server, port 8765 (zh streaming zipformer)
+models/.venv/bin/python -u models/asr_server.py
+
+# 2. zh TTS server, port 8766 (VITS theresa)
+models/.venv/bin/python -u models/tts_server.py
+
+# 3. en TTS server, port 8767 (Piper lessac); used in translate mode
+models/.venv/bin/python -u models/tts_server_en.py
+
+# 4. Any OpenAI-compatible LLM server (POST /v1/chat/completions), port 8080 by default.
+#    Default example: llama.cpp llama-server with Qwen3.5-9B (Q4_K_M, 5.68 GB, Apache-2.0).
+#    The first start downloads the model into the llama.cpp cache.
+llama-server -hf unsloth/Qwen3.5-9B-GGUF:Q4_K_M --no-mmproj \
+  --chat-template-kwargs '{"enable_thinking":false}' -c 8192 -ngl 99 --port 8080
+
+# 5. The prx-voice binary, port 3000 by default
+cargo run -p prx-voice-bin
+```
+
+The assistant keeps per-session conversation history (in memory, dropped when the session
+closes) and sends it to the LLM with every turn. It is bounded to the last 12 exchanges and
+about 4000 characters, oldest first; an interrupted reply is kept as far as it was produced,
+a failed turn is not kept, and translate mode never uses history.
+
+Notes:
+
+- `python -u` keeps the server logs unbuffered, so they are visible when output is redirected
+  to a file. Run every command from the repository root; the default model paths are relative.
+- `models/requirements.txt` pins `sherpa-onnx<2`: sherpa-onnx 2.x removed the built-in
+  espeak-ng phonemizer, so the English Piper voice cannot synthesize any text with it.
+- Qwen3.5 thinks by default; `enable_thinking:false` turns that off, which a voice reply needs
+  (otherwise the first audio waits for the whole thinking phase). `--no-mmproj` skips the
+  vision projector, which the voice path does not use. The model is
+  [`unsloth/Qwen3.5-9B-GGUF`](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF), file
+  `Qwen3.5-9B-Q4_K_M.gguf` (a GGUF conversion of Apache-2.0 `Qwen/Qwen3.5-9B`); expect roughly
+  7-8 GB of memory with the 8192-token context. Any other OpenAI-compatible server works too:
+  point `LLM_BASE_URL` at it (add `LLM_MODEL` / `LLM_API_KEY` if it needs them). Ollama keeps
+  working through `LLM_BASE_URL=http://localhost:11434` and `LLM_MODEL=<pulled model>`.
+
+The binary resolves these service addresses once at first use; the defaults apply when a
+variable is unset:
+
+| Variable | Default | Used for |
+|----------|---------|----------|
+| `ASR_URL` | `http://localhost:8765` | ASR server (`POST /asr`) |
+| `LLM_BASE_URL` | `http://localhost:8080` | OpenAI-compatible LLM server (`POST {base}/v1/chat/completions`, streamed) |
+| `LLM_MODEL` | `qwen2.5:1.5b` | Model name sent in the request (llama-server ignores it; Ollama needs a pulled model) |
+| `LLM_API_KEY` | unset | Sent as `Authorization: Bearer ...` only when set and non-empty (hosted endpoints) |
+| `OLLAMA_URL` / `OLLAMA_MODEL` | unset | Deprecated fallbacks for `LLM_BASE_URL` / `LLM_MODEL`, used only when the new variable is unset |
+| `TTS_URL` | `http://localhost:8766` | zh TTS server (`POST /tts`) |
+| `TTS_EN_URL` | `http://localhost:8767` | en TTS server (translate mode) |
+| `TTS_CLONE_URL` | `http://localhost:8768` | voice clone TTS server (clone mode) |
+| `PRX_VOICE_HOST` / `PRX_VOICE_PORT` | `0.0.0.0` / `3000` | listen address of the binary |
+
+The Python servers read `ASR_PORT`, `TTS_PORT`, `TTS_EN_PORT`, `ASR_MODEL_DIR`,
+`TTS_MODEL_DIR` and `TTS_EN_MODEL_DIR` (defaults: ports 8765/8766/8767 and the directories
+fetched by `models/download.sh`).
+
+Acceptance check: send a 16 kHz mono PCM16 WAV recording through the stream WebSocket. The
+client creates a session, streams the audio, sends `audio_end` and prints every text message
+(`transcript`, `token`, `response`, ...) and the byte count of each binary TTS frame:
+
+```bash
+cargo run -p prx-voice-adapter --example ws_voice_client -- recording.wav --base-url http://127.0.0.1:3000
+```
+
 ### Docker
 
 ```bash
@@ -134,7 +212,7 @@ adapters:
 | ASR | `local` | Sherpa-ONNX offline ASR |
 | Agent | `mock` | Echo agent for testing |
 | Agent | `openai` | OpenAI GPT models (`OPENAI_API_KEY`) |
-| Agent | `local` | Ollama local LLM |
+| Agent | `local` | Ollama local LLM (adapter layer; the realtime stream path uses `LLM_BASE_URL` instead) |
 | TTS | `mock` | Returns silence for testing |
 | TTS | `azure` | Azure Cognitive Services TTS (`AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION`) |
 | TTS | `local` | Sherpa-ONNX offline TTS |
@@ -146,9 +224,9 @@ adapters:
 ```
 POST   /api/v1/sessions              Create a new voice session
 GET    /api/v1/sessions/:id          Get session details
-POST   /api/v1/sessions/:id/end      End a session
+POST   /api/v1/sessions/:id/close    Close a session
 POST   /api/v1/sessions/:id/interrupt Interrupt current playback
-GET    /api/v1/sessions/:id/events   SSE event stream
+GET    /api/v1/sessions/:id/events   Event stream (WebSocket)
 GET    /api/v1/health/live           Liveness probe
 GET    /api/v1/health/ready          Readiness probe
 GET    /api/v1/metrics               Prometheus metrics
@@ -157,7 +235,8 @@ GET    /api/v1/metrics               Prometheus metrics
 ### WebSocket
 
 ```
-GET    /api/v1/ws/:session_id        Full-duplex audio + events
+GET    /api/v1/sessions/:id/stream   Full-duplex audio + events (PCM16 16 kHz in, PCM16 16 kHz out)
+GET    /api/v1/stream                Unified multi-session stream
 ```
 
 All REST responses use a unified envelope:

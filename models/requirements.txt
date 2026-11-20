@@ -1,0 +1,17 @@
+# Python packages imported by the server scripts in this directory.
+# Run the servers from the repository root (the default model paths are relative).
+
+# asr_server.py, tts_server.py, tts_server_en.py (the default voice path need only this line).
+# OfflineTts / OfflineTtsConfig / OnlineRecognizer.from_transducer are used; they exist from 1.10.
+# Must stay below 2.0: sherpa-onnx 2.x dropped the built-in espeak-ng phonemizer, so the
+# Piper English voice (tts_server_en.py) cannot synthesize any text with it.
+sherpa-onnx>=1.10.0,<2
+
+# voice_clone_server.py (optional voice clone server; heavy: pulls in torch).
+numpy>=1.24
+soundfile>=0.12
+scipy>=1.10
+requests>=2.28
+torch
+torchaudio
+f5-tts

@@ -14,6 +14,7 @@
 /models/*
 !/models/*.py
 !/models/*.sh
+!/models/requirements.txt
 
 # Web console build artifacts and dependencies
 /web-console/node_modules/

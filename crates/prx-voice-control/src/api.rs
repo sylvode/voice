@@ -30,6 +30,8 @@ use tracing::{error, warn, info};
 use uuid::Uuid;
 
 use crate::connection::ConnectionMeta;
+use crate::conversation::{ConversationHistory, TurnOutcome};
+use prx_voice_state::transition::SessionState;
 
 static RATE_LIMITER: LazyLock<RateLimiter> = LazyLock::new(|| {
     RateLimiter::new(RateLimitConfig {
@@ -805,10 +807,13 @@ async fn handle_realtime_stream(
     // Clone voice mode
     let clone_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let clone_speaker = Arc::new(parking_lot::Mutex::new(String::new()));
+    // Conversation history and running turn of this session; both live as long as this handler.
+    let history: SharedHistory = Arc::new(parking_lot::Mutex::new(ConversationHistory::new()));
+    let mut active_turn: Option<ActiveTurn> = None;
 
     // Pre-init ASR engine once for this stream
     use prx_voice_adapter::local::engine::{AsrAudioInput, AsrEngineConfig, HttpAsrEngine, LocalAsrEngine};
-    let mut asr_engine = HttpAsrEngine::new("http://localhost:8765");
+    let mut asr_engine = HttpAsrEngine::new(&crate::local_services::LocalServices::get().asr_url);
     {
         let config = AsrEngineConfig {
             engine: "http".into(),
@@ -860,10 +865,13 @@ async fn handle_realtime_stream(
                             let is_translate = translate_mode.load(std::sync::atomic::Ordering::Relaxed);
                             let is_clone = clone_mode.load(std::sync::atomic::Ordering::Relaxed);
                             let spk = clone_speaker.lock().clone();
-                            streaming_turn(
-                                &sink_main, &orch_clone, &http_client, user_text,
-                                is_translate, if is_clone { Some(spk) } else { None },
-                            ).await;
+                            start_turn(&mut active_turn, TurnJob {
+                                sink: sink_main.clone(), orch: orch_clone.clone(),
+                                http: http_client.clone(), history: history.clone(),
+                                user_text, translate: is_translate,
+                                clone_speaker: if is_clone { Some(spk) } else { None },
+                                sid_prefix: None,
+                            }).await;
                         }
                         "audio_start" => {
                             audio_buffer.clear();
@@ -935,21 +943,25 @@ async fn handle_realtime_stream(
                             let is_translate = translate_mode.load(std::sync::atomic::Ordering::Relaxed);
                             let is_clone = clone_mode.load(std::sync::atomic::Ordering::Relaxed);
                             let spk = clone_speaker.lock().clone();
-                            streaming_turn(
-                                &sink_main, &orch_clone, &http_client, asr_text,
-                                is_translate, if is_clone { Some(spk) } else { None },
-                            ).await;
+                            start_turn(&mut active_turn, TurnJob {
+                                sink: sink_main.clone(), orch: orch_clone.clone(),
+                                http: http_client.clone(), history: history.clone(),
+                                user_text: asr_text, translate: is_translate,
+                                clone_speaker: if is_clone { Some(spk) } else { None },
+                                sid_prefix: None,
+                            }).await;
                         }
                         "interrupt" => {
-                            let mut o = orch_clone.lock().await;
-                            let _ = o.interrupt().await;
-                            let msg = serde_json::json!({"type": "status", "status": "interrupted"});
-                            if let Ok(text) = serde_json::to_string(&msg) {
-                                let mut s = sink_main.lock().await;
-                                let _ = s.send(Message::Text(text.into())).await;
+                            if interrupt_turn(&mut active_turn, &orch_clone).await {
+                                ws_send_json(&sink_main, serde_json::json!({
+                                    "type": "status", "status": "interrupted"
+                                })).await;
                             }
                         }
                         "close" => {
+                            if let Some(turn) = active_turn.take() {
+                                turn.stop().await;
+                            }
                             let mut o = orch_clone.lock().await;
                             let _ = o.close("user_requested").await;
                             let msg = serde_json::json!({"type": "status", "status": "closed"});
@@ -975,6 +987,9 @@ async fn handle_realtime_stream(
         }
     }
 
+    if let Some(turn) = active_turn.take() {
+        turn.stop().await;
+    }
     event_task.abort();
     let mut s = sink.lock().await;
     let _ = s.close().await;
@@ -991,18 +1006,82 @@ async fn ws_send_json(
     }
 }
 
-/// True streaming turn: orchestrator state → Agent stream → sentence-level TTS → audio stream.
-/// When `translate` is true, user speaks Chinese and AI replies in English.
-/// When `clone_speaker` is Some, uses clone TTS server with that speaker ID.
-async fn streaming_turn(
-    sink: &Arc<tokio::sync::Mutex<futures_util::stream::SplitSink<WebSocket, Message>>>,
-    orch: &Arc<tokio::sync::Mutex<SessionOrchestrator>>,
-    http: &reqwest::Client,
+/// Shared handle to the conversation history of one session.
+type SharedHistory = Arc<parking_lot::Mutex<ConversationHistory>>;
+
+/// A streaming turn running in its own task, so the message loop stays responsive
+/// to `interrupt` while the reply is generated and spoken.
+struct ActiveTurn {
+    cancel: tokio_util::sync::CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveTurn {
+    fn is_running(&self) -> bool {
+        !self.handle.is_finished()
+    }
+
+    /// Cancel the turn and wait until it has recorded its outcome.
+    async fn stop(self) {
+        self.cancel.cancel();
+        let _ = self.handle.await;
+    }
+}
+
+/// Everything a spawned turn needs, owned.
+struct TurnJob {
+    sink: Arc<tokio::sync::Mutex<futures_util::stream::SplitSink<WebSocket, Message>>>,
+    orch: Arc<tokio::sync::Mutex<SessionOrchestrator>>,
+    http: reqwest::Client,
+    history: SharedHistory,
     user_text: String,
     translate: bool,
     clone_speaker: Option<String>,
-) {
-    streaming_turn_inner(sink, orch, http, user_text, translate, clone_speaker, None).await;
+    sid_prefix: Option<String>,
+}
+
+/// Start a turn as a task. A turn that is still running in `slot` is cancelled first
+/// (new user input barges in) and finishes recording before the new one starts.
+async fn start_turn(slot: &mut Option<ActiveTurn>, job: TurnJob) {
+    if let Some(prev) = slot.take() {
+        prev.stop().await;
+    }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let token = cancel.clone();
+    let handle = tokio::spawn(async move {
+        streaming_turn_inner(
+            &job.sink, &job.orch, &job.http, &job.history, &token,
+            job.user_text, job.translate, job.clone_speaker, job.sid_prefix,
+        )
+        .await;
+    });
+    *slot = Some(ActiveTurn { cancel, handle });
+}
+
+/// Handle an `interrupt` command: cancel a running streaming turn, or (when the
+/// orchestrator is thinking or speaking) interrupt it. With nothing to interrupt this is
+/// a no-op, so the state machine never sees an interrupt it would reject.
+/// Returns true when something was interrupted.
+async fn interrupt_turn(
+    slot: &mut Option<ActiveTurn>,
+    orch: &Arc<tokio::sync::Mutex<SessionOrchestrator>>,
+) -> bool {
+    let mut interrupted = false;
+    if let Some(turn) = slot.take() {
+        if turn.is_running() {
+            interrupted = true;
+        }
+        turn.stop().await;
+    }
+    let mut o = orch.lock().await;
+    if matches!(o.state(), SessionState::Thinking | SessionState::Speaking) {
+        let _ = o.interrupt().await;
+        interrupted = true;
+    }
+    if !interrupted {
+        tracing::debug!(state = ?o.state(), "interrupt ignored: nothing to interrupt");
+    }
+    interrupted
 }
 
 /// Inner implementation with optional binary-frame session ID prefix.
@@ -1010,10 +1089,17 @@ async fn streaming_turn(
 /// When `sid_prefix` is `Some`, every TTS binary frame is prefixed with the
 /// 36-byte UUID hex so the client can route audio to the correct session.
 /// Legacy per-session WebSocket callers pass `None` (no prefix needed).
+///
+/// The outcome is recorded in `history` (assistant branch only): completed replies in
+/// full, interrupted replies as far as they were produced, failed turns not at all.
+/// Translate-mode exchanges are never recorded.
+#[allow(clippy::too_many_arguments)]
 async fn streaming_turn_inner(
     sink: &Arc<tokio::sync::Mutex<futures_util::stream::SplitSink<WebSocket, Message>>>,
     orch: &Arc<tokio::sync::Mutex<SessionOrchestrator>>,
     http: &reqwest::Client,
+    history: &SharedHistory,
+    cancel: &tokio_util::sync::CancellationToken,
     user_text: String,
     translate: bool,
     clone_speaker: Option<String>,
@@ -1030,106 +1116,119 @@ async fn streaming_turn_inner(
 
     ws_send_json(sink, serde_json::json!({"type": "status", "status": "thinking"})).await;
 
-    // Phase 2: Call Ollama directly for streaming tokens
-    let ollama_url = std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into());
-    let model = std::env::var("OLLAMA_MODEL").unwrap_or_else(|_| "qwen2.5:1.5b".into());
-
-    let (system_prompt, user_prompt) = if translate {
-        (
-            "You are a translation assistant. The user speaks to you in Chinese; \
-             you must reply only in English. Do not use any Chinese. Keep replies \
-             concise and natural, 1-3 sentences.",
-            format!("Translate the following sentence into English and respond naturally: \"{user_text}\"\n(reply in English only)"),
-        )
-    } else {
-        (
-            "You are a voice assistant. Reply in Chinese, keeping answers concise and natural, like a normal conversation. Keep each reply within 2-3 sentences.",
-            user_text.clone(),
-        )
+    // Phase 2 + 3: LLM request, token streaming, sentence-level TTS. Cancellation drops
+    // the future; `full_response` keeps what was produced up to that point.
+    let messages = {
+        let h = history.lock();
+        crate::llm_stream::turn_messages(translate, &h, &user_text)
+    };
+    let mut full_response = String::new();
+    let mut tts_started = false;
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => TurnOutcome::Interrupted,
+        r = run_llm_turn(
+            sink, http, &messages, translate, &clone_speaker, &sid_prefix,
+            &mut full_response, &mut tts_started,
+        ) => r,
     };
 
-    let body = serde_json::json!({
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": &user_prompt},
-        ],
-        "stream": true,
-        "options": {"temperature": 0.7, "num_predict": 256},
-    });
+    if !translate {
+        history.lock().record(outcome, &user_text, &full_response);
+    }
 
-    let response = match http.post(format!("{ollama_url}/api/chat")).json(&body).send().await {
+    match outcome {
+        TurnOutcome::Completed => {
+            ws_send_json(sink, serde_json::json!({
+                "type": "response",
+                "user_text": &user_text,
+                "agent_text": &full_response,
+            })).await;
+            ws_send_json(sink, serde_json::json!({"type": "tts_end"})).await;
+        }
+        TurnOutcome::Interrupted => {
+            // The `interrupt` handler reports the "interrupted" status to the client.
+            if tts_started {
+                ws_send_json(sink, serde_json::json!({"type": "tts_end"})).await;
+            }
+        }
+        TurnOutcome::Failed => {}
+    }
+}
+
+/// Call the LLM and stream the reply to the client, speaking it sentence by sentence.
+/// Errors are reported to the client here; the returned outcome is `Failed` for them.
+#[allow(clippy::too_many_arguments)]
+async fn run_llm_turn(
+    sink: &Arc<tokio::sync::Mutex<futures_util::stream::SplitSink<WebSocket, Message>>>,
+    http: &reqwest::Client,
+    messages: &[crate::conversation::ChatMessage],
+    translate: bool,
+    clone_speaker: &Option<String>,
+    sid_prefix: &Option<String>,
+    full_response: &mut String,
+    tts_started: &mut bool,
+) -> TurnOutcome {
+    let services = crate::local_services::LocalServices::get();
+    let body = crate::llm_stream::build_request_body_with_messages(&services.llm_model, messages);
+    let url = crate::llm_stream::chat_completions_url(&services.llm_base_url);
+    let mut request = http.post(&url).json(&body);
+    if let Some(key) = &services.llm_api_key {
+        request = request.bearer_auth(key);
+    }
+
+    let response = match request.send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             let status = r.status();
-            ws_send_json(sink, serde_json::json!({"type": "error", "message": format!("Ollama {status}")})).await;
-            return;
+            tracing::warn!(%status, %url, "LLM server returned an error status");
+            ws_send_json(sink, serde_json::json!({"type": "error", "message": crate::llm_stream::http_error_message(status)})).await;
+            return TurnOutcome::Failed;
         }
         Err(e) => {
-            ws_send_json(sink, serde_json::json!({"type": "error", "message": format!("Ollama unreachable: {e}")})).await;
-            return;
+            tracing::warn!(error = %e, %url, "LLM server unreachable");
+            ws_send_json(sink, serde_json::json!({"type": "error", "message": crate::llm_stream::unreachable_message(&e)})).await;
+            return TurnOutcome::Failed;
         }
     };
 
     // Signal TTS start
     ws_send_json(sink, serde_json::json!({"type": "tts_start", "sample_rate": 16000})).await;
+    *tts_started = true;
 
-    // Phase 3: Stream tokens, accumulate sentences, TTS each sentence
     let mut stream = response.bytes_stream();
-    let mut json_buf = String::new();
-    let mut full_response = String::new();
+    let mut parser = crate::llm_stream::SseParser::new();
     let mut sentence_buf = String::new();
+    let mut done = false;
 
-    while let Some(chunk_result) = stream.next().await {
-        let chunk = match chunk_result {
-            Ok(c) => c,
-            Err(_) => break,
+    while !done {
+        // On end of stream or a read error, flush the last unterminated line and stop.
+        let (events, last) = match stream.next().await {
+            Some(Ok(chunk)) => (parser.push(&chunk), false),
+            Some(Err(_)) | None => (parser.finish().into_iter().collect(), true),
         };
-        json_buf.push_str(&String::from_utf8_lossy(&chunk));
+        done = last;
+        for event in events {
+            match event {
+                crate::llm_stream::SseEvent::Content(content) => {
+                    full_response.push_str(&content);
+                    sentence_buf.push_str(&content);
 
-        while let Some(line_end) = json_buf.find('\n') {
-            let line = json_buf[..line_end].trim().to_string();
-            json_buf = json_buf[line_end + 1..].to_string();
-            if line.is_empty() {
-                continue;
-            }
+                    // Send token to client for real-time text display
+                    ws_send_json(sink, serde_json::json!({
+                        "type": "token",
+                        "token": &content,
+                        "cumulative": &*full_response,
+                    })).await;
 
-            #[derive(serde::Deserialize)]
-            struct OllamaChunk {
-                message: Option<OllamaMsg>,
-                done: Option<bool>,
-            }
-            #[derive(serde::Deserialize)]
-            struct OllamaMsg {
-                content: Option<String>,
-            }
-
-            if let Ok(parsed) = serde_json::from_str::<OllamaChunk>(&line) {
-                let is_done = parsed.done.unwrap_or(false);
-
-                if let Some(msg) = parsed.message {
-                    if let Some(content) = msg.content {
-                        if !content.is_empty() {
-                            full_response.push_str(&content);
-                            sentence_buf.push_str(&content);
-
-                            // Send token to client for real-time text display
-                            ws_send_json(sink, serde_json::json!({
-                                "type": "token",
-                                "token": &content,
-                                "cumulative": &full_response,
-                            })).await;
-
-                            // Check for sentence boundary to trigger TTS
-                            if has_sentence_boundary(&sentence_buf) {
-                                let sentence = std::mem::take(&mut sentence_buf);
-                                tts_and_stream(sink, http, &sentence, translate, &clone_speaker, &sid_prefix).await;
-                            }
-                        }
+                    // Check for sentence boundary to trigger TTS
+                    if has_sentence_boundary(&sentence_buf) {
+                        let sentence = std::mem::take(&mut sentence_buf);
+                        tts_and_stream(sink, http, &sentence, translate, clone_speaker, sid_prefix).await;
                     }
                 }
-
-                if is_done {
+                crate::llm_stream::SseEvent::Done => {
+                    done = true;
                     break;
                 }
             }
@@ -1138,18 +1237,9 @@ async fn streaming_turn_inner(
 
     // TTS any remaining text
     if !sentence_buf.is_empty() {
-        tts_and_stream(sink, http, &sentence_buf, translate, &clone_speaker, &sid_prefix).await;
+        tts_and_stream(sink, http, &sentence_buf, translate, clone_speaker, sid_prefix).await;
     }
-
-    // Signal response complete
-    ws_send_json(sink, serde_json::json!({
-        "type": "response",
-        "user_text": &user_text,
-        "agent_text": &full_response,
-    })).await;
-
-    // Signal TTS end
-    ws_send_json(sink, serde_json::json!({"type": "tts_end"})).await;
+    TurnOutcome::Completed
 }
 
 /// Check if buffer contains a sentence boundary (Chinese/English punctuation).
@@ -1178,15 +1268,16 @@ async fn tts_and_stream(
     // Route to appropriate TTS server
     let use_clone = clone_speaker.as_ref().is_some_and(|s| !s.is_empty());
 
+    let services = crate::local_services::LocalServices::get();
     let (tts_url, body) = if use_clone {
-        let url = std::env::var("TTS_CLONE_URL").unwrap_or_else(|_| "http://localhost:8768".into());
+        let url = services.tts_clone_url.clone();
         let lang = if translate { "en" } else { "zh" };
         (url, serde_json::json!({"text": text, "speed": 1.0, "speaker": clone_speaker, "lang": lang}))
     } else if translate {
-        let url = std::env::var("TTS_EN_URL").unwrap_or_else(|_| "http://localhost:8767".into());
+        let url = services.tts_en_url.clone();
         (url, serde_json::json!({"text": text, "speed": 1.0}))
     } else {
-        let url = std::env::var("TTS_URL").unwrap_or_else(|_| "http://localhost:8766".into());
+        let url = services.tts_url.clone();
         (url, serde_json::json!({"text": text, "speed": 1.0}))
     };
 
@@ -1503,6 +1594,10 @@ struct SessionStreamState {
     translate_mode: bool,
     clone_mode: bool,
     clone_speaker: String,
+    /// Conversation history of this session; dropped together with the session state.
+    history: SharedHistory,
+    /// Streaming turn currently running for this session, if any.
+    active_turn: Option<ActiveTurn>,
 }
 
 /// Main handler for the unified persistent WebSocket connection.
@@ -1551,7 +1646,7 @@ async fn handle_unified_stream(
     // Pre-init ASR engine once for this connection.
     use prx_voice_adapter::local::engine::{AsrEngineConfig, HttpAsrEngine, LocalAsrEngine};
     let asr_engine = Arc::new(tokio::sync::Mutex::new(HttpAsrEngine::new(
-        "http://localhost:8765",
+        &crate::local_services::LocalServices::get().asr_url,
     )));
     {
         let config = AsrEngineConfig {
@@ -1677,11 +1772,12 @@ async fn handle_unified_stream(
                                         .to_string();
                                     if user_text.is_empty() { continue; }
 
-                                    let (translate, clone_spk) = {
+                                    let (translate, clone_spk, history) = {
                                         let states = session_states.lock().await;
                                         if let Some(ss) = states.get(&sid) {
                                             (ss.translate_mode,
-                                             if ss.clone_mode { Some(ss.clone_speaker.clone()) } else { None })
+                                             if ss.clone_mode { Some(ss.clone_speaker.clone()) } else { None },
+                                             ss.history.clone())
                                         } else {
                                             continue;
                                         }
@@ -1692,11 +1788,12 @@ async fn handle_unified_stream(
                                         sessions.get(&sid).cloned()
                                     };
                                     if let Some(orch_arc) = orch_arc {
-                                        let prefix = Some(sid.as_uuid().to_string());
-                                        streaming_turn_inner(
-                                            &sink, &orch_arc, &http_client, user_text,
-                                            translate, clone_spk, prefix,
-                                        ).await;
+                                        spawn_session_turn(&session_states, sid, TurnJob {
+                                            sink: sink.clone(), orch: orch_arc,
+                                            http: http_client.clone(), history,
+                                            user_text, translate, clone_speaker: clone_spk,
+                                            sid_prefix: Some(sid.as_uuid().to_string()),
+                                        }).await;
                                     }
                                 }
                             }
@@ -1707,12 +1804,17 @@ async fn handle_unified_stream(
                                         sessions.get(&sid).cloned()
                                     };
                                     if let Some(orch_arc) = orch_arc {
-                                        let mut o = orch_arc.lock().await;
-                                        let _ = o.interrupt().await;
-                                        ws_send_json(&sink, serde_json::json!({
-                                            "type": "status", "sid": sid.to_string(),
-                                            "status": "interrupted"
-                                        })).await;
+                                        let turn = {
+                                            let mut states = session_states.lock().await;
+                                            states.get_mut(&sid).and_then(|ss| ss.active_turn.take())
+                                        };
+                                        let mut slot = turn;
+                                        if interrupt_turn(&mut slot, &orch_arc).await {
+                                            ws_send_json(&sink, serde_json::json!({
+                                                "type": "status", "sid": sid.to_string(),
+                                                "status": "interrupted"
+                                            })).await;
+                                        }
                                     }
                                 }
                             }
@@ -1775,7 +1877,14 @@ async fn handle_unified_stream(
         }
     }
 
-    // Cleanup: cancel background tasks and unregister connection.
+    // Cleanup: cancel running turns and background tasks, unregister connection.
+    let running: Vec<ActiveTurn> = {
+        let mut states = session_states.lock().await;
+        states.values_mut().filter_map(|ss| ss.active_turn.take()).collect()
+    };
+    for turn in running {
+        turn.stop().await;
+    }
     event_task.abort();
     let orphaned = state.conn_mgr.remove_connection(&conn_id);
     for sid in orphaned {
@@ -1861,6 +1970,8 @@ async fn handle_stream_create_session(
         translate_mode: false,
         clone_mode: false,
         clone_speaker: String::new(),
+        history: Arc::new(parking_lot::Mutex::new(ConversationHistory::new())),
+        active_turn: None,
     });
 
     state.audit.append(AuditRecord::new(
@@ -1891,6 +2002,15 @@ async fn handle_stream_close_session(
     let Some(sid) = parse_sid_from_cmd(cmd) else { return };
     let reason = cmd.get("reason").and_then(|v| v.as_str()).unwrap_or("user_ended");
 
+    // Stop a running turn first; it still holds the orchestrator while it works.
+    let running = {
+        let mut states = session_states.lock().await;
+        states.get_mut(&sid).and_then(|ss| ss.active_turn.take())
+    };
+    if let Some(turn) = running {
+        turn.stop().await;
+    }
+
     let orch_arc = { state.sessions.read().get(&sid).cloned() };
     if let Some(orch_arc) = orch_arc {
         let mut orch = orch_arc.lock().await;
@@ -1919,11 +2039,12 @@ async fn handle_stream_audio_end(
 ) {
     use prx_voice_adapter::local::engine::{AsrAudioInput, LocalAsrEngine};
 
-    let (audio, translate, clone_spk) = {
+    let (audio, translate, clone_spk, history) = {
         let mut states = session_states.lock().await;
         let Some(ss) = states.get_mut(&sid) else { return };
         let audio = std::mem::take(&mut ss.audio_buffer);
-        (audio, ss.translate_mode, if ss.clone_mode { Some(ss.clone_speaker.clone()) } else { None })
+        (audio, ss.translate_mode, if ss.clone_mode { Some(ss.clone_speaker.clone()) } else { None },
+         ss.history.clone())
     };
 
     if audio.is_empty() {
@@ -1978,8 +2099,39 @@ async fn handle_stream_audio_end(
         sessions.get(&sid).cloned()
     };
     if let Some(orch_arc) = orch_arc {
-        let prefix = Some(sid.as_uuid().to_string());
-        streaming_turn_inner(sink, &orch_arc, http_client, asr_text, translate, clone_spk, prefix).await;
+        spawn_session_turn(session_states, sid, TurnJob {
+            sink: sink.clone(), orch: orch_arc, http: http_client.clone(), history,
+            user_text: asr_text, translate, clone_speaker: clone_spk,
+            sid_prefix: Some(sid.as_uuid().to_string()),
+        }).await;
+    }
+}
+
+/// Start a turn for a session of the unified stream and keep its handle in the session
+/// state. A turn still running for that session is cancelled first.
+async fn spawn_session_turn(
+    session_states: &Arc<tokio::sync::Mutex<HashMap<SessionId, SessionStreamState>>>,
+    sid: SessionId,
+    job: TurnJob,
+) {
+    let mut slot = {
+        let mut states = session_states.lock().await;
+        match states.get_mut(&sid) {
+            Some(ss) => ss.active_turn.take(),
+            None => return,
+        }
+    };
+    start_turn(&mut slot, job).await;
+    let mut states = session_states.lock().await;
+    match states.get_mut(&sid) {
+        Some(ss) => ss.active_turn = slot,
+        // The session was closed while the turn was starting.
+        None => {
+            drop(states);
+            if let Some(turn) = slot {
+                turn.stop().await;
+            }
+        }
     }
 }
 

@@ -3,8 +3,8 @@
 PRX Voice — 本地 TTS HTTP Server (sherpa-onnx VITS)
 接收 POST /tts 的 JSON {text, speed?}，返回 PCM16 音频。
 
-启动: python3 models/tts_server.py
-端口: 8766
+Start: python3 -u models/tts_server.py
+Port: 8766
 """
 import json
 import os
@@ -68,11 +68,19 @@ class TTSHandler(BaseHTTPRequestHandler):
                 speed = float(req.get("speed", 1.0))
 
                 if not text:
-                    self.send_json({"error": "empty text"})
+                    self.send_json({"error": "empty text"}, status=400)
                     return
 
                 # Synthesize
                 audio = tts.generate(text, sid=0, speed=speed)
+                if audio.sample_rate <= 0 or len(audio.samples) == 0:
+                    msg = (
+                        f"synthesis produced no audio for {text[:40]!r} "
+                        "(check the server log for the sherpa-onnx error)"
+                    )
+                    print(f"TTS: {msg}")
+                    self.send_json({"error": msg}, status=500)
+                    return
                 src_rate = audio.sample_rate
                 samples = audio.samples
 
@@ -100,7 +108,7 @@ class TTSHandler(BaseHTTPRequestHandler):
 
             except Exception as e:
                 traceback.print_exc()
-                self.send_json({"error": str(e)})
+                self.send_json({"error": str(e)}, status=500)
         else:
             self.send_error(404)
 
@@ -110,9 +118,9 @@ class TTSHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-    def send_json(self, data):
+    def send_json(self, data, status=200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
