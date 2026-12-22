@@ -1,6 +1,6 @@
-# PRX Voice Engine
+# Voice (Sylvode Voice)
 
-A real-time voice conversation orchestration engine built in Rust. PRX Voice manages the full lifecycle of AI-powered voice sessions — from speech recognition to agent reasoning to speech synthesis — with enterprise-grade observability, multi-tenancy, and compliance built in.
+A real-time voice conversation orchestration engine built in Rust. **Voice** (`sylvode/voice`) manages the full lifecycle of AI-powered voice sessions — from speech recognition to agent reasoning to speech synthesis — with enterprise-grade observability, multi-tenancy, and compliance built in.
 
 ## Architecture
 
